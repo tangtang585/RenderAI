@@ -5,9 +5,10 @@ from typing import Optional
 import httpx
 import sympy as sp
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="RenderAI", version="1.0.0")
+app = FastAPI(title="RenderAI", version="1.1.0")
 
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
@@ -23,33 +24,34 @@ class MathRequest(BaseModel):
 
 
 def safe_sympy_expression(source: str):
-    """Parse a small, allow-listed mathematical expression."""
-    if not re.fullmatch(r"[0-9a-zA-Z_+\-*/^().=,\s]+", source):
-        raise ValueError("Use only numbers, variables, and basic math operators.")
-    if "__" in source:
-        raise ValueError("Invalid expression.")
+    if not re.fullmatch(r"[0-9a-zA-Z_+\-*/^().=,\s]+", source) or "__" in source:
+        raise ValueError("Use numbers, variables, and basic math operators only.")
 
     names = {
-        "sqrt": sp.sqrt, "sin": sp.sin, "cos": sp.cos,
-        "tan": sp.tan, "log": sp.log, "pi": sp.pi, "E": sp.E,
+        "sqrt": sp.sqrt, "sin": sp.sin, "cos": sp.cos, "tan": sp.tan,
+        "log": sp.log, "pi": sp.pi, "E": sp.E,
     }
     for name in re.findall(r"\b[a-zA-Z][a-zA-Z0-9_]*\b", source):
         if name not in names:
             names[name] = sp.Symbol(name)
 
     from sympy.parsing.sympy_parser import (
-        parse_expr, standard_transformations, implicit_multiplication_application,
-        convert_xor,
+        parse_expr, standard_transformations,
+        implicit_multiplication_application, convert_xor,
     )
     transformations = standard_transformations + (
-        implicit_multiplication_application, convert_xor
+        implicit_multiplication_application, convert_xor,
     )
     return parse_expr(
         source,
         local_dict=names,
-        global_dict={"__builtins__": {}, "Integer": sp.Integer,
-                     "Float": sp.Float, "Rational": sp.Rational,
-                     "Symbol": sp.Symbol},
+        global_dict={
+            "__builtins__": {},
+            "Integer": sp.Integer,
+            "Float": sp.Float,
+            "Rational": sp.Rational,
+            "Symbol": sp.Symbol,
+        },
         transformations=transformations,
         evaluate=True,
     )
@@ -58,10 +60,8 @@ def safe_sympy_expression(source: str):
 def solve_math(source: str):
     if "=" in source:
         left, right = source.split("=", 1)
-        lhs = safe_sympy_expression(left)
-        rhs = safe_sympy_expression(right)
-        equation = sp.Eq(lhs, rhs)
-        symbols = sorted(equation.free_symbols, key=lambda s: s.name)
+        equation = sp.Eq(safe_sympy_expression(left), safe_sympy_expression(right))
+        symbols = sorted(equation.free_symbols, key=lambda item: item.name)
         if len(symbols) == 1:
             variable = symbols[0]
             answers = sp.solve(equation, variable)
@@ -69,22 +69,26 @@ def solve_math(source: str):
                 "kind": "equation",
                 "steps": [
                     f"Start with: {sp.sstr(equation)}",
-                    f"Move everything to one side: {sp.sstr(lhs - rhs)} = 0",
+                    f"Move everything to one side: {sp.sstr(equation.lhs - equation.rhs)} = 0",
                     f"Solve for {variable}: {', '.join(map(sp.sstr, answers)) or 'no solution found'}",
                 ],
-                "answer": [sp.sstr(x) for x in answers],
+                "answer": [sp.sstr(item) for item in answers],
             }
-        return {"kind": "equation", "steps": [sp.sstr(equation)],
-                "answer": sp.sstr(sp.solve(equation, symbols))}
-    expr = safe_sympy_expression(source)
-    simplified = sp.simplify(expr)
+        return {
+            "kind": "equation",
+            "steps": [sp.sstr(equation)],
+            "answer": sp.sstr(sp.solve(equation, symbols)),
+        }
+
+    expression = safe_sympy_expression(source)
+    simplified = sp.simplify(expression)
     factored = sp.factor(simplified)
     return {
         "kind": "expression",
         "steps": [
-            f"Original expression: {sp.sstr(expr)}",
+            f"Original expression: {sp.sstr(expression)}",
             f"Simplify: {sp.sstr(simplified)}",
-            f"Factorized form: {sp.sstr(factored)}",
+            f"Factored form: {sp.sstr(factored)}",
         ],
         "answer": sp.sstr(simplified),
     }
@@ -99,8 +103,10 @@ async def ask_configured_model(message: str) -> Optional[str]:
     payload = {
         "model": LLM_MODEL,
         "messages": [
-            {"role": "system", "content":
-             "You are a helpful assistant. Explain reasoning clearly and show math steps."},
+            {
+                "role": "system",
+                "content": "You are RenderAI, a helpful assistant. Explain clearly and show math steps when useful.",
+            },
             {"role": "user", "content": message},
         ],
         "temperature": 0.2,
@@ -116,14 +122,9 @@ async def ask_configured_model(message: str) -> Optional[str]:
         return data["choices"][0]["message"]["content"]
 
 
-@app.get("/")
+@app.get("/", response_class=FileResponse)
 def root():
-    return {
-        "name": "RenderAI",
-        "status": "online",
-        "mode": "model-connected" if LLM_BASE_URL and LLM_MODEL else "free-math-mode",
-        "endpoints": ["/health", "/chat", "/math"],
-    }
+    return FileResponse("index.html")
 
 
 @app.get("/health")
@@ -149,13 +150,13 @@ async def chat(request: ChatRequest):
             break
 
     looks_like_math = bool(re.search(r"\d", candidate)) and bool(
-        re.search(r"[=+\-*/^()]|\b(solve|calculate|simplify|factor)\b", candidate, re.I)
+        re.search(r"[=+*/^()-]|\b(solve|calculate|simplify|factor)\b", candidate, re.I)
     )
     if looks_like_math:
         try:
             result = solve_math(candidate)
             return {
-                "reply": "Here is the symbolic math result.",
+                "reply": "Here is the math result.",
                 "math": result,
                 "mode": "sympy",
             }
@@ -171,10 +172,9 @@ async def chat(request: ChatRequest):
 
     return {
         "reply": (
-            "RenderAI is running in free math mode. I can solve supported equations "
-            "and simplify expressions at /math. General-purpose AI chat needs an "
-            "LLM endpoint configured with LLM_BASE_URL and LLM_MODEL; this free "
-            "Render instance does not have enough memory to host a useful LLM itself."
+            "RenderAI is online in free math mode. I can solve supported equations "
+            "and simplify expressions. General AI chat is not connected yet: add an "
+            "OpenAI-compatible model endpoint in Render environment variables to enable it."
         ),
         "mode": "free-math-mode",
     }
