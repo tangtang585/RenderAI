@@ -1,5 +1,9 @@
 import os
 import re
+import asyncio
+import hashlib
+import urllib.request
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -8,11 +12,20 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="RenderAI", version="1.1.1")
+app = FastAPI(title="RenderAI", version="1.2.0")
 
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "")
+
+# Tiny local GGUF model. It is downloaded to the instance's temporary disk on
+# first general-chat request, not during deploy or health checks.
+MODEL_URL = "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/c6f2d396a5faa22c9722908d47e8da81a5d8cebc/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+MODEL_SHA256 = "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d"
+MODEL_PATH = Path("/tmp/renderai-smollm2-135m-q4km.gguf")
+_local_model = None
+_model_lock = asyncio.Lock()
+_model_error: Optional[str] = None
 
 
 class ChatRequest(BaseModel):
@@ -24,14 +37,14 @@ class MathRequest(BaseModel):
 
 
 def safe_sympy_expression(source: str):
-    if not re.fullmatch(r"[0-9a-zA-Z_+\-*/^().=,\s]+", source) or "__" in source:
+    if not re.fullmatch(r"[0-9a-zA-Z_+\\-*/^().=,\\s]+", source) or "__" in source:
         raise ValueError("Use numbers, variables, and basic math operators only.")
 
     names = {
         "sqrt": sp.sqrt, "sin": sp.sin, "cos": sp.cos, "tan": sp.tan,
         "log": sp.log, "pi": sp.pi, "E": sp.E,
     }
-    for name in re.findall(r"\b[a-zA-Z][a-zA-Z0-9_]*\b", source):
+    for name in re.findall(r"\\b[a-zA-Z][a-zA-Z0-9_]*\\b", source):
         if name not in names:
             names[name] = sp.Symbol(name)
 
@@ -47,13 +60,9 @@ def safe_sympy_expression(source: str):
         local_dict=names,
         global_dict={
             "__builtins__": {},
-            "Integer": sp.Integer,
-            "Float": sp.Float,
-            "Rational": sp.Rational,
-            "Symbol": sp.Symbol,
-            "Add": sp.Add,
-            "Mul": sp.Mul,
-            "Pow": sp.Pow,
+            "Integer": sp.Integer, "Float": sp.Float,
+            "Rational": sp.Rational, "Symbol": sp.Symbol,
+            "Add": sp.Add, "Mul": sp.Mul, "Pow": sp.Pow,
         },
         transformations=transformations,
         evaluate=True,
@@ -77,24 +86,72 @@ def solve_math(source: str):
                 ],
                 "answer": [sp.sstr(item) for item in answers],
             }
-        return {
-            "kind": "equation",
-            "steps": [sp.sstr(equation)],
-            "answer": sp.sstr(sp.solve(equation, symbols)),
-        }
-
+        return {"kind": "equation", "steps": [sp.sstr(equation)], "answer": sp.sstr(sp.solve(equation, symbols))}
     expression = safe_sympy_expression(source)
     simplified = sp.simplify(expression)
-    factored = sp.factor(simplified)
     return {
         "kind": "expression",
         "steps": [
             f"Original expression: {sp.sstr(expression)}",
             f"Simplify: {sp.sstr(simplified)}",
-            f"Factored form: {sp.sstr(factored)}",
+            f"Factored form: {sp.sstr(sp.factor(simplified))}",
         ],
         "answer": sp.sstr(simplified),
     }
+
+
+def _download_and_load_model():
+    global _model_error
+    try:
+        import llama_cpp
+        if not MODEL_PATH.exists() or _sha256_file(MODEL_PATH) != MODEL_SHA256:
+            partial = MODEL_PATH.with_suffix(".download")
+            digest = hashlib.sha256()
+            request = urllib.request.Request(MODEL_URL, headers={"User-Agent": "RenderAI/1.2"})
+            with urllib.request.urlopen(request, timeout=180) as response, open(partial, "wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    digest.update(chunk)
+            if digest.hexdigest() != MODEL_SHA256:
+                partial.unlink(missing_ok=True)
+                raise RuntimeError("Downloaded model checksum did not match.")
+            partial.replace(MODEL_PATH)
+
+        model = llama_cpp.Llama(
+            model_path=str(MODEL_PATH),
+            n_ctx=256,
+            n_threads=1,
+            n_batch=32,
+            use_mmap=True,
+            use_mlock=False,
+            verbose=False,
+        )
+        _model_error = None
+        return model
+    except Exception as exc:
+        _model_error = f"{type(exc).__name__}: {exc}"[:400]
+        raise
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+async def get_local_model():
+    global _local_model
+    if _local_model is not None:
+        return _local_model
+    async with _model_lock:
+        if _local_model is None:
+            _local_model = await asyncio.to_thread(_download_and_load_model)
+    return _local_model
 
 
 async def ask_configured_model(message: str) -> Optional[str]:
@@ -128,6 +185,17 @@ def health():
     return {"ok": True}
 
 
+@app.get("/model-status")
+def model_status():
+    return {
+        "engine": "llama.cpp",
+        "model": "SmolLM2-135M-Instruct Q4_K_M",
+        "loaded": _local_model is not None,
+        "downloaded": MODEL_PATH.exists(),
+        "error": _model_error,
+    }
+
+
 @app.post("/math")
 def math_endpoint(request: MathRequest):
     try:
@@ -145,28 +213,34 @@ async def chat(request: ChatRequest):
             candidate = candidate[len(prefix):].strip()
             break
 
-    looks_like_math = bool(re.search(r"\d", candidate)) and bool(
-        re.search(r"[=+*/^()-]|\b(solve|calculate|simplify|factor)\b", candidate, re.I)
+    looks_like_math = bool(re.search(r"\\d", candidate)) and bool(
+        re.search(r"[=+*/^()-]|\\b(solve|calculate|simplify|factor)\\b", candidate, re.I)
     )
     if looks_like_math:
         try:
-            result = solve_math(candidate)
-            return {"reply": "Here is the math result.", "math": result, "mode": "sympy"}
+            return {"reply": "Here is the math result.", "math": solve_math(candidate), "mode": "sympy"}
         except Exception:
             pass
 
     try:
-        model_reply = await ask_configured_model(message)
-        if model_reply:
-            return {"reply": model_reply, "mode": "external-model"}
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"Model provider error: {exc}")
-
-    return {
-        "reply": (
-            "RenderAI is online in free math mode. I can solve supported equations "
-            "and simplify expressions. General AI chat is not connected yet: add an "
-            "OpenAI-compatible model endpoint in Render environment variables to enable it."
-        ),
-        "mode": "free-math-mode",
-    }
+        configured_reply = await ask_configured_model(message)
+        if configured_reply:
+            return {"reply": configured_reply, "mode": "external-model"}
+        model = await get_local_model()
+        result = await asyncio.to_thread(
+            model.create_chat_completion,
+            messages=[
+                {"role": "system", "content": "You are RenderAI, a concise and helpful assistant. Be honest when unsure."},
+                {"role": "user", "content": message},
+            ],
+            max_tokens=120,
+            temperature=0.3,
+        )
+        reply = result["choices"][0]["message"]["content"].strip()
+        return {"reply": reply or "The small model returned an empty response.", "mode": "local-smollm2-135m"}
+    except Exception as exc:
+        detail = _model_error or f"{type(exc).__name__}: {exc}"
+        return {
+            "reply": "The local AI model could not start on this Render instance. Your math solver is still available. Model error: " + detail,
+            "mode": "local-model-unavailable",
+        }
