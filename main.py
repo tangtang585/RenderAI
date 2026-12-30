@@ -23,6 +23,7 @@ LLM_MODEL = os.getenv("LLM_MODEL", "")
 MODEL_URL = "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/c6f2d396a5faa22c9722908d47e8da81a5d8cebc/SmolLM2-135M-Instruct-Q4_K_M.gguf"
 MODEL_SHA256 = "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d"
 MODEL_PATH = Path("/tmp/renderai-smollm2-135m-q4km.gguf")
+ENABLE_LOCAL_MODEL = os.getenv("ENABLE_LOCAL_MODEL", "false").lower() in ("1", "true", "yes", "on")
 _local_model = None
 _model_lock = asyncio.Lock()
 _model_error: Optional[str] = None
@@ -222,10 +223,16 @@ async def chat(request: ChatRequest):
         except Exception:
             pass
 
+    greeting = message.lower().strip(" .,!?:;")
+    if greeting in {"hi", "hello", "hey", "yo", "sup", "hiya", "good morning", "good afternoon", "good evening"}:
+        return {"reply": "Hey! RenderAI is online. Ask me a math question, or try again when local AI is enabled.", "mode": "built-in-greeting"}
+
     try:
         configured_reply = await ask_configured_model(message)
         if configured_reply:
             return {"reply": configured_reply, "mode": "external-model"}
+        if not ENABLE_LOCAL_MODEL:
+            return {"reply": "The local AI model is paused to keep this 512 MB Render Free instance stable. Greetings and the math solver still work. General AI chat needs a larger runtime or an explicitly enabled model.", "mode": "local-model-disabled"}
         model = await get_local_model()
         result = await asyncio.to_thread(
             model.create_chat_completion,
