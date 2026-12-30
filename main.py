@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="RenderAI", version="1.1.0")
+app = FastAPI(title="RenderAI", version="1.1.1")
 
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
@@ -51,6 +51,9 @@ def safe_sympy_expression(source: str):
             "Float": sp.Float,
             "Rational": sp.Rational,
             "Symbol": sp.Symbol,
+            "Add": sp.Add,
+            "Mul": sp.Mul,
+            "Pow": sp.Pow,
         },
         transformations=transformations,
         evaluate=True,
@@ -103,20 +106,13 @@ async def ask_configured_model(message: str) -> Optional[str]:
     payload = {
         "model": LLM_MODEL,
         "messages": [
-            {
-                "role": "system",
-                "content": "You are RenderAI, a helpful assistant. Explain clearly and show math steps when useful.",
-            },
+            {"role": "system", "content": "You are RenderAI, a helpful assistant. Explain clearly and show math steps when useful."},
             {"role": "user", "content": message},
         ],
         "temperature": 0.2,
     }
     async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            f"{LLM_BASE_URL}/chat/completions",
-            headers=headers,
-            json=payload,
-        )
+        response = await client.post(f"{LLM_BASE_URL}/chat/completions", headers=headers, json=payload)
         response.raise_for_status()
         data = response.json()
         return data["choices"][0]["message"]["content"]
@@ -155,11 +151,7 @@ async def chat(request: ChatRequest):
     if looks_like_math:
         try:
             result = solve_math(candidate)
-            return {
-                "reply": "Here is the math result.",
-                "math": result,
-                "mode": "sympy",
-            }
+            return {"reply": "Here is the math result.", "math": result, "mode": "sympy"}
         except Exception:
             pass
 
