@@ -37,14 +37,14 @@ class MathRequest(BaseModel):
 
 
 def safe_sympy_expression(source: str):
-    if not re.fullmatch(r"[0-9a-zA-Z_+\\-*/^().=,\\s]+", source) or "__" in source:
+    if not re.fullmatch(r"[0-9a-zA-Z_+\-*/^().=,\s]+", source) or "__" in source:
         raise ValueError("Use numbers, variables, and basic math operators only.")
 
     names = {
         "sqrt": sp.sqrt, "sin": sp.sin, "cos": sp.cos, "tan": sp.tan,
         "log": sp.log, "pi": sp.pi, "E": sp.E,
     }
-    for name in re.findall(r"\\b[a-zA-Z][a-zA-Z0-9_]*\\b", source):
+    for name in re.findall(r"\b[a-zA-Z][a-zA-Z0-9_]*\b", source):
         if name not in names:
             names[name] = sp.Symbol(name)
 
@@ -213,8 +213,8 @@ async def chat(request: ChatRequest):
             candidate = candidate[len(prefix):].strip()
             break
 
-    looks_like_math = bool(re.search(r"\\d", candidate)) and bool(
-        re.search(r"[=+*/^()-]|\\b(solve|calculate|simplify|factor)\\b", candidate, re.I)
+    looks_like_math = bool(re.search(r"\d", candidate)) and bool(
+        re.search(r"[=+*/^()-]|\b(solve|calculate|simplify|factor)\b", candidate, re.I)
     )
     if looks_like_math:
         try:
