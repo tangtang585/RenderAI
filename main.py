@@ -23,7 +23,7 @@ LLM_MODEL = os.getenv("LLM_MODEL", "")
 MODEL_URL = "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/c6f2d396a5faa22c9722908d47e8da81a5d8cebc/SmolLM2-135M-Instruct-Q4_K_M.gguf"
 MODEL_SHA256 = "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d"
 MODEL_PATH = Path("/tmp/renderai-smollm2-135m-q4km.gguf")
-ENABLE_LOCAL_MODEL = os.getenv("ENABLE_LOCAL_MODEL", "false").lower() in ("1", "true", "yes", "on")
+ENABLE_LOCAL_MODEL = os.getenv("ENABLE_LOCAL_MODEL", "true").lower() in ("1", "true", "yes", "on")
 _local_model = None
 _model_lock = asyncio.Lock()
 _model_error: Optional[str] = None
@@ -123,9 +123,10 @@ def _download_and_load_model():
 
         model = llama_cpp.Llama(
             model_path=str(MODEL_PATH),
-            n_ctx=256,
+            n_ctx=128,
             n_threads=1,
-            n_batch=32,
+            n_batch=8,
+            n_ubatch=8,
             use_mmap=True,
             use_mlock=False,
             verbose=False,
@@ -232,7 +233,7 @@ async def chat(request: ChatRequest):
         if configured_reply:
             return {"reply": configured_reply, "mode": "external-model"}
         if not ENABLE_LOCAL_MODEL:
-            return {"reply": "The local AI model is paused to keep this 512 MB Render Free instance stable. Greetings and the math solver still work. General AI chat needs a larger runtime or an explicitly enabled model.", "mode": "local-model-disabled"}
+            return {"reply": "The local AI model is disabled. Set ENABLE_LOCAL_MODEL=true to enable it.", "mode": "local-model-disabled"}
         model = await get_local_model()
         result = await asyncio.to_thread(
             model.create_chat_completion,
@@ -240,7 +241,7 @@ async def chat(request: ChatRequest):
                 {"role": "system", "content": "You are RenderAI, a concise and helpful assistant. Be honest when unsure."},
                 {"role": "user", "content": message},
             ],
-            max_tokens=120,
+            max_tokens=64,
             temperature=0.3,
         )
         reply = result["choices"][0]["message"]["content"].strip()
